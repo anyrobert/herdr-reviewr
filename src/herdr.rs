@@ -416,6 +416,9 @@ impl PaneIds {
 
 /// Stamp our pane's `reviewr` label unless the user named it; best effort, never waited on.
 pub fn label_pane(ids: &PaneIds) {
+    if crate::hc::active() {
+        return;
+    }
     let (Some(ws), Some(pane)) = (ids.workspace.clone(), ids.pane.clone()) else { return };
     thread::spawn(move || {
         // An unreadable listing stamps anyway: the rename fails too, and both log.
@@ -427,6 +430,9 @@ pub fn label_pane(ids: &PaneIds) {
 
 /// Clear our `reviewr` label on exit, waiting at most a bound.
 pub fn clear_pane_label(ids: &PaneIds) {
+    if crate::hc::active() {
+        return;
+    }
     let (Some(ws), Some(pane)) = (ids.workspace.clone(), ids.pane.clone()) else { return };
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -447,6 +453,9 @@ fn current_label(ws: &str, pane: &str) -> Option<String> {
 
 /// This plugin's config directory from herdr, `None` when herdr cannot say.
 pub fn plugin_config_dir() -> Option<String> {
+    if crate::hc::active() {
+        return crate::hc::config_dir().map(|dir| dir.to_string_lossy().into_owned());
+    }
     let rx = herdr_on_thread(vec!["plugin".into(), "config-dir".into(), plugin_id()]);
     let Ok(answer) = rx.recv_timeout(ANSWER_BOUND) else {
         logln!("plugin config-dir unanswered after {ANSWER_BOUND:?}; no config directory");
@@ -464,6 +473,9 @@ fn agent_list() -> Result<Vec<AgentPane>, HerdrError> {
 
 /// The lone agent, or the lone one in reviewr's tab, unless `choose`; else the picker over all.
 pub fn send_target(ids: &PaneIds, choose: bool) -> Result<SendTarget, SendError> {
+    if crate::hc::active() {
+        return crate::hc::send_target(choose);
+    }
     let (ws, me) = (ids.workspace.as_deref(), ids.pane.as_deref());
     let agents = agent_list()?;
     // Candidates: agents in our workspace other than our pane, in herdr's own order.
@@ -683,6 +695,9 @@ const SEND_BOUND: Duration = Duration::from_secs(5).saturating_add(ANSWER_BOUND)
 
 /// Paste literal text into the agent pane's input, unsubmitted, in one socket request.
 pub fn send_text(pane: &str, text: &str) -> Result<(), SendError> {
+    if crate::hc::active() {
+        return crate::hc::send_text(pane, text);
+    }
     let Some(socket) = var_os("HERDR_SOCKET_PATH") else {
         logln!("no HERDR_SOCKET_PATH to send through");
         return Err(HerdrError::Unanswered.into());
@@ -927,7 +942,7 @@ const PASTE_END: &str = "\x1b[201~";
 
 /// The batch as one bracketed paste, line breaks as herdr's own paste encodes them on this OS,
 /// every inner terminator stripped in one pass.
-fn pasted(text: &str) -> String {
+pub(crate) fn pasted(text: &str) -> String {
     let text: std::borrow::Cow<'_, str> =
         if cfg!(windows) { crate::text::crlf_line_breaks(text).into() } else { text.into() };
     let mut body = String::with_capacity(text.len());
@@ -942,6 +957,9 @@ fn pasted(text: &str) -> String {
 
 /// Focus the agent pane so the reviewer can add context and submit.
 pub fn focus(pane: &str) -> Result<(), HerdrError> {
+    if crate::hc::active() {
+        return crate::hc::focus(pane);
+    }
     call(&["agent", "focus", pane]).map(drop)
 }
 

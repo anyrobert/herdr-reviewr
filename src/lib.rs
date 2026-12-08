@@ -12,6 +12,7 @@ pub mod file_list;
 pub mod forge;
 pub mod git;
 pub mod gitlab;
+pub mod hc;
 pub mod herdr;
 pub mod herdr_socket;
 pub mod highlight;
