@@ -76,8 +76,18 @@ fn parse_terminals(json: &str) -> Result<Vec<Terminal>, HerdrError> {
         .map_err(|_| HerdrError::Unreadable)
 }
 
+/// One of the app's tools: on the inherited PATH, then `~/.local/bin`, else the host bins.
+fn tool(name: &str) -> std::process::Command {
+    crate::proc::user_command(name)
+        .or_else(|| {
+            let local = dirs::home_dir()?.join(".local/bin").join(name);
+            local.is_file().then(|| std::process::Command::new(local))
+        })
+        .unwrap_or_else(|| crate::proc::command(name))
+}
+
 fn call(args: &[&str]) -> Result<String, HerdrError> {
-    let mut cmd = crate::proc::command("hc");
+    let mut cmd = tool("hc");
     cmd.args(args);
     let deadline = Instant::now() + CALL_BOUND;
     match crate::proc::run_tree(cmd, || Instant::now() >= deadline) {
@@ -106,15 +116,20 @@ fn target_among(
     preferred: Option<&str>,
     choose: bool,
 ) -> Result<SendTarget, SendError> {
-    let mut agents: Vec<Terminal> =
-        terminals.into_iter().filter(|t| t.is_agent() && Some(t.address.as_str()) != me).collect();
-    if let Some(pos) = preferred.and_then(|want| agents.iter().position(|t| t.address == want)) {
-        let first = agents.remove(pos);
-        if !choose {
-            return Ok(SendTarget::One(first.choice()));
+    let others: Vec<Terminal> =
+        terminals.into_iter().filter(|t| Some(t.address.as_str()) != me).collect();
+    let named = preferred.and_then(|want| others.iter().position(|t| t.address == want));
+    let mut agents: Vec<Terminal> = Vec::new();
+    for (index, terminal) in others.into_iter().enumerate() {
+        if Some(index) == named {
+            agents.insert(0, terminal);
+        } else if terminal.is_agent() {
+            agents.push(terminal);
         }
-        agents.insert(0, first);
-    } else if preferred.is_some() && !choose {
+    }
+    if named.is_some() && !choose {
+        agents.truncate(1);
+    } else if preferred.is_some() && named.is_none() && !choose {
         return Err(SendError::NoAgent);
     }
     match agents.as_slice() {
@@ -125,7 +140,7 @@ fn target_among(
 }
 
 fn readiness_in(terminals: &[Terminal], address: &str) -> Result<(), SendError> {
-    match terminals.iter().find(|t| t.address == address && t.is_agent()) {
+    match terminals.iter().find(|t| t.address == address) {
         None => Err(HerdrError::PaneGone.into()),
         Some(t) if t.status.as_deref().map(Status::from_wire) == Some(Status::Blocked) => {
             Err(SendError::AtPrompt)
@@ -147,11 +162,12 @@ pub fn send_text(address: &str, text: &str) -> Result<(), SendError> {
 
 #[cfg(unix)]
 fn attach_paste(address: &str, paste: &str) -> Result<(), HerdrError> {
+    let hc = tool("hc").get_program().to_string_lossy().into_owned();
     let mut cmd = crate::proc::command("script");
     if cfg!(target_os = "macos") {
-        cmd.args(["-q", "/dev/null", "hc", "attach", address]);
+        cmd.args(["-q", "/dev/null", &hc, "attach", address]);
     } else {
-        cmd.args(["-q", "-c", &format!("hc attach {address}"), "/dev/null"]);
+        cmd.args(["-q", "-c", &format!("'{hc}' attach {address}"), "/dev/null"]);
     }
     let mut child =
         cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(
@@ -197,7 +213,7 @@ fn attach_paste(_address: &str, _paste: &str) -> Result<(), HerdrError> {
 /// Bring the agent's terminal forward in the app; best effort.
 pub fn focus(address: &str) -> Result<(), HerdrError> {
     let params = serde_json::json!({ "terminal": address }).to_string();
-    let mut cmd = crate::proc::command("herdr-app");
+    let mut cmd = tool("herdr-app");
     cmd.args(["do", "agent.focus", &params]);
     let deadline = Instant::now() + CALL_BOUND;
     crate::proc::run_tree(cmd, || Instant::now() >= deadline)
@@ -271,6 +287,14 @@ mod tests {
     }
 
     #[test]
+    fn a_named_terminal_is_a_target_even_without_an_agent_status() {
+        let target = target_among(parsed(), None, Some("t2"), false).unwrap();
+        assert_eq!(addresses(target), ["t2"]);
+        let target = target_among(parsed(), None, Some("t2"), true).unwrap();
+        assert_eq!(addresses(target), ["t2", "t1", "t3", "t4"]);
+    }
+
+    #[test]
     fn a_missing_preferred_agent_is_no_agent() {
         let result = target_among(parsed(), None, Some("t8"), false);
         assert_eq!(result, Err(SendError::NoAgent));
@@ -309,7 +333,7 @@ mod tests {
         let all = parsed();
         assert_eq!(readiness_in(&all, "t1"), Ok(()));
         assert_eq!(readiness_in(&all, "t3"), Err(SendError::AtPrompt));
-        assert_eq!(readiness_in(&all, "t2"), Err(HerdrError::PaneGone.into()));
+        assert_eq!(readiness_in(&all, "t2"), Ok(()));
         assert_eq!(readiness_in(&all, "t7"), Err(HerdrError::PaneGone.into()));
     }
 }
