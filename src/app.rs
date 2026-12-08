@@ -724,6 +724,11 @@ pub struct App {
     keep_above: Option<usize>,
     /// The file crossing a hunk step armed at the file's last hunk.
     armed_cross: Option<ArmedCross>,
+    /// Set by the event loop while a list key repeats: the cursor moves without opening each
+    /// file it passes, so a held key never queues one git diff and highlight per row.
+    pub defer_opens: bool,
+    /// A list move skipped its open under `defer_opens`; [`Self::open_deferred`] catches up.
+    deferred_open: bool,
     /// Whether this compose opened from the comments list, to return there.
     resume_list: bool,
     /// Directories toggled away from the tab's default, by path.
@@ -966,6 +971,8 @@ impl App {
             diff_reveal: None,
             keep_above: None,
             armed_cross: None,
+            defer_opens: false,
+            deferred_open: false,
             resume_list: false,
             toggled_dirs: HashSet::new(),
             stash: TabStash::default(),
@@ -3186,7 +3193,7 @@ impl App {
             Focus::Files => {
                 if !self.file_rows.is_empty() {
                     self.file_cursor = step(self.file_cursor, delta, self.file_rows.len());
-                    self.open_cursor_file();
+                    self.open_cursor_file_or_defer();
                     // Reveal even unmoved, to pull the cursor back after a wheel.
                     self.reveal_files = true;
                 }
@@ -3207,11 +3214,35 @@ impl App {
 
     /// Open the file under the cursor if it isn't the one shown.
     fn open_cursor_file(&mut self) {
+        self.deferred_open = false;
         if let Some(i) = self.file_under_cursor_index()
             && Some(self.entries[i].path.as_str()) != self.diff_path.as_deref()
         {
             self.reset_diff_view();
             self.load_read();
+        }
+    }
+
+    /// Open the file under the list cursor, or under `defer_opens` leave it for
+    /// [`Self::open_deferred`].
+    fn open_cursor_file_or_defer(&mut self) {
+        if self.defer_opens {
+            self.deferred_open = true;
+        } else {
+            self.open_cursor_file();
+        }
+    }
+
+    /// Whether a list move left its file unopened.
+    #[must_use]
+    pub fn has_deferred_open(&self) -> bool {
+        self.deferred_open
+    }
+
+    /// Open the file a deferred list move left under the cursor.
+    pub fn open_deferred(&mut self) {
+        if self.deferred_open {
+            self.open_cursor_file();
         }
     }
 
@@ -3233,7 +3264,12 @@ impl App {
         let from = if self.focus == Focus::Files { self.file_cursor } else { self.open_file_row() };
         let Some(row) = self.file_row_from(from, forward) else { return };
         self.file_cursor = row;
-        self.open_cursor_file();
+        // The diff pane steps from the open file, so only the list may leave it behind.
+        if self.focus == Focus::Files {
+            self.open_cursor_file_or_defer();
+        } else {
+            self.open_cursor_file();
+        }
         self.reveal_files = true;
     }
 

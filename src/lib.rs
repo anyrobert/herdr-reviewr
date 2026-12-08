@@ -342,6 +342,14 @@ const STATUS_TTL: Duration = Duration::from_secs(4);
 /// Stillness on the pane's edge this long completes a gesture whose release went past the pane.
 const EXIT_DEADLINE: Duration = Duration::from_secs(1);
 
+/// List moves closer than this are a held key: the cursor runs ahead and the file opens once it
+/// stops. Above any key-repeat rate, below the gap between deliberate taps.
+const MOVE_BURST: Duration = Duration::from_millis(150);
+
+/// The quiet after a burst's last move that opens its file: twice the burst's own key-repeat gap,
+/// so a fast repeat lands fast, never below this floor.
+const MOVE_SETTLE_FLOOR: Duration = Duration::from_millis(40);
+
 /// The `PR` tab's fallback refetch, for forge changes with no local signal.
 const PR_POLL: Duration = Duration::from_mins(1);
 
@@ -935,6 +943,7 @@ fn event_loop(
     let mut repaint_whole = false;
     // Input that showed the pane, held for the repaint; clicks aimed at the stale frame dropped.
     let mut held: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
+    let mut burst = MoveBurst::default();
     // The last dispatched world job, which completions are tagged against.
     let mut world_live = LiveJob::default();
     // When a background refresh may run: batches gather, then wait out the debounce and the budget.
@@ -978,6 +987,9 @@ fn event_loop(
             }
 
             app.catch_up_held_view();
+            if app.has_deferred_open() && burst.settle_left(Instant::now()).is_zero() {
+                app.open_deferred();
+            }
             let size = terminal.size()?;
             let area = Rect::new(0, 0, size.width, size.height);
             // A frame reads the config only when it changed; a hidden pane reads it once shown.
@@ -1372,6 +1384,10 @@ fn event_loop(
             {
                 timeout = timeout.min(wait);
             }
+            // Wake when a held list key's burst settles, to open the file it stopped on.
+            if app.has_deferred_open() {
+                timeout = timeout.min(burst.settle_left(Instant::now()));
+            }
             // Wake at the exit deadline, so an abandoned gesture completes on time.
             if app.gesture_active() && mouse_exited {
                 timeout = timeout.min(EXIT_DEADLINE.saturating_sub(last_mouse.elapsed()));
@@ -1409,7 +1425,16 @@ fn event_loop(
                 }
                 match event {
                     Event::Key(k) if k.kind == KeyEventKind::Press => {
-                        if let Err(e) = handle_key(app, k, area, painted_frame.keymap()) {
+                        // A held list key runs the cursor ahead; any other key first opens the
+                        // file it stopped on, so it acts on what the cursor shows.
+                        if is_list_move(app, k, painted_frame.keymap()) {
+                            app.defer_opens = burst.step(Instant::now());
+                        } else {
+                            app.open_deferred();
+                        }
+                        let handled = handle_key(app, k, area, painted_frame.keymap());
+                        app.defer_opens = false;
+                        if let Err(e) = handled {
                             app.status = format!("error: {e}");
                         }
                         logln!(
@@ -1432,6 +1457,7 @@ fn event_loop(
                     }
                     Event::Mouse(m) => {
                         last_mouse = Instant::now();
+                        app.open_deferred();
                         // This frame's heights, so a drag never re-measures the diff.
                         if let Err(e) =
                             handle_mouse(app, m, area, &heights, painted_frame.keymap(), &Clipboard)
@@ -1748,6 +1774,76 @@ fn edit_command(app: &mut App, code: KeyCode, ctrl: bool, alt: bool, word: bool)
     true
 }
 
+/// The keymap action `key` is bound to, if any.
+fn key_action(key: KeyEvent, keymap: &Keymap) -> Option<crate::keymap::Action> {
+    let code = match key.code {
+        KeyCode::Char(c) => keymap::KeyCode::Char(c),
+        KeyCode::Left => keymap::KeyCode::Left,
+        KeyCode::Right => keymap::KeyCode::Right,
+        KeyCode::Up => keymap::KeyCode::Up,
+        KeyCode::Down => keymap::KeyCode::Down,
+        KeyCode::PageUp => keymap::KeyCode::PageUp,
+        KeyCode::PageDown => keymap::KeyCode::PageDown,
+        KeyCode::Tab => keymap::KeyCode::Tab,
+        _ => return None,
+    };
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    keymap.action_for(crate::keymap::Key { ctrl, alt, code })
+}
+
+/// Whether `key` moves the file list's cursor, the one move that may defer its open.
+fn is_list_move(app: &App, key: KeyEvent, keymap: &Keymap) -> bool {
+    use crate::keymap::Action as K;
+    app.mode == Mode::Normal
+        && app.question.is_none()
+        && !app.composing()
+        && app.focus == Focus::Files
+        && matches!(
+            key_action(key, keymap),
+            Some(
+                K::Down
+                    | K::Up
+                    | K::PageDown
+                    | K::PageUp
+                    | K::HalfDown
+                    | K::HalfUp
+                    | K::NextFile
+                    | K::PrevFile
+            )
+        )
+}
+
+/// A held list key's timing: moves inside one burst defer their open until it settles.
+#[derive(Default)]
+struct MoveBurst {
+    last: Option<Instant>,
+    gap: Duration,
+}
+
+impl MoveBurst {
+    /// Note a list move now; whether it continues a burst, so its open waits.
+    fn step(&mut self, now: Instant) -> bool {
+        let gap = self.last.map(|last| now.saturating_duration_since(last));
+        self.last = Some(now);
+        match gap.filter(|gap| *gap < MOVE_BURST) {
+            Some(gap) => {
+                self.gap = gap;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The time left before a burst's deferred open is due.
+    fn settle_left(&self, now: Instant) -> Duration {
+        let settle = (self.gap * 2).clamp(MOVE_SETTLE_FLOOR, MOVE_BURST);
+        self.last.map_or(Duration::ZERO, |last| {
+            settle.saturating_sub(now.saturating_duration_since(last))
+        })
+    }
+}
+
 /// Map one key press onto `App` through the painted frame's `keymap`.
 pub fn handle_key(app: &mut App, key: KeyEvent, area: Rect, keymap: &Keymap) -> Result<()> {
     let done = dispatch_key(app, key, area, keymap);
@@ -1758,7 +1854,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent, area: Rect, keymap: &Keymap) -> 
 /// [`handle_key`]'s dispatch: the key's own action, its many early returns ahead of the tail.
 fn dispatch_key(app: &mut App, key: KeyEvent, area: Rect, keymap: &Keymap) -> Result<()> {
     use crate::keymap::Action as K;
-    use KeyCode::{Char, Down, Enter, Esc, Left, PageDown, PageUp, Right, Tab, Up};
+    use KeyCode::{Char, Down, Enter, Esc, PageDown, PageUp, Tab, Up};
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
     // A keypress cancels the gesture but keeps consuming its drag events until mouse-up.
@@ -1835,19 +1931,7 @@ fn dispatch_key(app: &mut App, key: KeyEvent, area: Rect, keymap: &Keymap) -> Re
     }
 
     // Bound keys resolve through the keymap; the rest fall to the fixed `esc`.
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let code = match key.code {
-        Char(c) => Some(keymap::KeyCode::Char(c)),
-        Left => Some(keymap::KeyCode::Left),
-        Right => Some(keymap::KeyCode::Right),
-        Up => Some(keymap::KeyCode::Up),
-        Down => Some(keymap::KeyCode::Down),
-        PageUp => Some(keymap::KeyCode::PageUp),
-        PageDown => Some(keymap::KeyCode::PageDown),
-        Tab => Some(keymap::KeyCode::Tab),
-        _ => None,
-    };
-    let action = code.and_then(|code| keymap.action_for(crate::keymap::Key { ctrl, alt, code }));
+    let action = key_action(key, keymap);
 
     // A question owns the keyboard: its key drops, `s`/`y` export, others stay, `q` repeats as no-op.
     if app.question.is_some() {
@@ -2749,6 +2833,25 @@ fn dispatch_mouse(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod move_burst_tests {
+    use super::*;
+
+    #[test]
+    fn only_repeat_paced_moves_defer_and_they_settle_at_twice_the_gap() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut burst = MoveBurst::default();
+        assert!(!burst.step(t0), "the first press opens at once");
+        assert!(burst.step(t0 + ms(30)), "a 30ms repeat continues the burst");
+        assert_eq!(burst.settle_left(t0 + ms(30)), ms(60));
+        assert_eq!(burst.settle_left(t0 + ms(100)), Duration::ZERO);
+        assert!(!burst.step(t0 + ms(400)), "a deliberate tap opens at once");
+        assert!(burst.step(t0 + ms(410)));
+        assert_eq!(burst.settle_left(t0 + ms(410)), MOVE_SETTLE_FLOOR, "the floor holds");
+    }
 }
 
 #[cfg(test)]

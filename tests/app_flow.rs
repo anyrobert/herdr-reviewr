@@ -330,6 +330,32 @@ fn a_resting_pointer_keeps_the_arm_but_a_gesture_drops_it() {
 }
 
 #[test]
+fn deferred_list_moves_open_only_the_file_the_cursor_stops_on() {
+    let r = Repo::init();
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        r.write(name, "x\n");
+    }
+    r.commit_all("init");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        r.write(name, "x2\n");
+    }
+    let mut app = app_on(&r);
+    app.focus = Focus::Files;
+    assert_eq!(app.diff_path.as_deref(), Some("a.rs"));
+
+    app.defer_opens = true;
+    app.move_cursor(1).unwrap();
+    app.next_file();
+    assert_eq!(app.diff_path.as_deref(), Some("a.rs"), "a held key opens nothing it passes");
+    assert!(app.has_deferred_open());
+
+    app.defer_opens = false;
+    app.open_deferred();
+    assert_eq!(app.diff_path.as_deref(), Some("c.rs"), "the burst opens where the cursor stopped");
+    assert!(!app.has_deferred_open());
+}
+
+#[test]
 fn file_skips_jump_file_to_file_from_either_pane() {
     let r = Repo::init();
     // Two files under `src/` so it stays a real directory row rather than folding into its child.
